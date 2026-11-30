@@ -9,12 +9,10 @@ import jz.pk.evcm.entity.User;
 import jz.pk.evcm.entity.UserRole;
 import jz.pk.evcm.exception.EmailAlreadyExistsException;
 import jz.pk.evcm.repository.UserRepository;
-import org.springframework.http.HttpStatus;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
-import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class AuthService {
@@ -55,7 +53,7 @@ public class AuthService {
                 )
         );
 
-       return userRepository.findByEmail(inputDto.email())
+        return userRepository.findByEmail(inputDto.email())
                 .orElseThrow(EntityNotFoundException::new);
     }
 }
