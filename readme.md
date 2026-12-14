@@ -6,6 +6,8 @@ EV Charger Map is being developed as a Bachelor of Engineering Thesis for the Ap
 
 This repository contains the backend service of the application. It lets users find EV charging stations within a radius of a chosen point or inside the visible map area, and narrow the results down to stations whose connectors fit the selected vehicle. It also manages user accounts and their personal vehicles. The project is still under heavy development so many changes may occur between versions. Expect updates.
 
+**AI contribution:** Claude Code was used under the author's supervision to generate repetitive parts of the code, unit tests and this README.
+
 ## Table of Contents
 
 - [Key Features](#key-features)
