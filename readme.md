@@ -4,34 +4,48 @@
 
 EV Charger Map is being developed as a Bachelor of Engineering Thesis for the Applied Computer Science program at Cracow University of Technology.
 
-This repository contains the backend service of the application. Currently, it provides an API to fetch EV charging stations, manage system users and their personal vehicles. The project is still under heavy development so many changes may occur between versions. Expect updates.
+This repository contains the backend service of the application. It lets users find EV charging stations within a radius of a chosen point or inside the visible map area, and narrow the results down to stations whose connectors fit the selected vehicle. It also manages user accounts and their personal vehicles. The project is still under heavy development so many changes may occur between versions. Expect updates.
 
-## Key Features:
+## Table of Contents
+
+- [Key Features](#key-features)
+- [Technology Stack](#technology-stack)
+- [Getting Started](#getting-started)
+- [Architecture](#architecture)
+- [Testing](#testing)
+- [API Documentation](#api-documentation)
+- [Copyright & Licensing](#copyright--licensing)
+
+## Key Features
 - **Secure Access & Roles:** Implemented JWT authentication with Role-Based Access Control (RBAC) to ensure data privacy and secure admin-only endpoints.
 - **Proximity Search:** Built spatial queries (via PostGIS and Hibernate-Spatial) leveraging database spatial indexing to help users instantly find nearby EV charging stations.
 - **Personalized Garage Management:** Developed CRUD operations allowing users to easily add, manage, and set an active vehicle.
 - **Hybrid API Architecture:** Utilized GraphQL for flexible, high-performance charger data retrieval, alongside REST APIs for authentication and vehicle management.
 - **Rate Limiting:** In-memory per-client limits (Bucket4j + Caffeine) protect the server from request floods: anonymous clients get 5 requests per minute (keyed by IP), authenticated users 20 per minute (keyed by account), admins, `/api/auth/**` and the API docs are exempt. Exceeding the limit returns `429` with a `Retry-After` header. Limits are configurable via the `rate-limit.*` properties in `application.properties`.
-- **Scheduled Replication (ChargerSync):** Automated a three-hour background sync of OpenChargeAPI data for major Polish cities. Routing client queries directly to this local database eliminates third-party network latency and completely bypasses external rate limits.
+- **Scheduled Replication (ChargerSync):** A background job syncs Open Charge Map data into the local database every three hours. The area is configurable through the `charger.sync.*` properties (by default 50 km around `50.0339, 19.5842`, up to 500 stations). Client queries are served from the local database only, so they do not depend on third-party latency or external rate limits.
+- **Car Catalogue:** A public list of EV brands and popular models with preset inlets, battery and charging power, used to fill in the vehicle form faster.
 
 ## Technology Stack
 
-- **Core:** Java 21 LTS, Spring Boot 4.1
+- **Core:** Java 21 LTS (Amazon Corretto, virtual threads enabled), Spring Boot 4.1
 - **Build Tool:** Gradle (Kotlin DSL)
-- **Database:** PostgreSQL 16 (Alpine Based Docker image), also used for tests via Testcontainers
-- **API:** REST (Spring WebMVC), GraphQL
-- **Security:** Spring Security, JWT (jjwt) for authentication
+- **Database:** PostgreSQL 16 with PostGIS 3.5 (`postgis/postgis:16-3.5-alpine`), schema versioned with Flyway
+- **Spatial:** Hibernate Spatial, JTS geometry types, GiST spatial index
+- **API:** REST (Spring WebMVC), GraphQL (Spring for GraphQL), OpenAPI / Swagger UI (springdoc)
+- **Security:** Spring Security, JWT (jjwt) access tokens, rotating refresh tokens
+- **Rate Limiting:** Bucket4j, Caffeine
 - **Mapping & Boilerplate:** MapStruct, Lombok
 - **Data Access:** Spring Data JPA
+- **Monitoring:** Spring Boot Actuator (health endpoint)
 - **Infrastructure:** Docker & Docker Compose
-- **Test Coverage:** JUnit 5, Mockito, Testcontainers, Github Actions CI pipeline
+- **Testing:** JUnit 5, Mockito, Testcontainers, GitHub Actions CI pipeline
 
 ## Getting Started
 
 To run the application locally, you need to configure the environment and start the required database services.
 
 ### 1. Environment Configuration
-Create a `.env` file in the root directory of the project and populate it with the required values:
+Create a `.env` file in the root directory of the project (you can copy `.env.sample`) and populate it with the required values:
 
 ```dotenv
 DB_NAME=evcm
@@ -45,16 +59,20 @@ JWT_SECRET_KEY=jwt_secret_key
 JWT_EXP_TIME=3600000
 BACKEND_PORT=8080
 ```
+
+`ADMIN_EMAIL` and `ADMIN_PASSWORD` are optional. On startup the server creates an admin account (roles `USER` and `ADMIN`) if it does not exist yet, by default `admin@localhost` / `admin`. Change these values outside local development.
+
 ### 2. Running the Application
-Once the .env file is ready you can run the entire application by a single command thanks to docker compose. It will start two containers: server and the database.
-The project uses a PostgreSQL database with PostGIS extension (delivered via docker image based on alpine). You can start the app with a single command:
+Once the `.env` file is ready, Docker Compose starts the whole backend: the server container (`backend-server`) and the PostgreSQL + PostGIS database (`evcm_postgis`). The server waits until the database passes its health check. The backend service is defined under the `dev` profile:
 
 ```bash
-docker-compose up -d
+docker compose --profile dev up -d
 ```
 
-### 4. Running Tests
-To execute the test suite run the following command:
+To run the server from the IDE or with `./gradlew bootRun` instead, start only the database with `docker compose up -d`. Flyway creates the schema on the first start, and the first charger sync runs one hour after startup (admins can trigger an import earlier, see [Admin](#admin--apiadminchargers)).
+
+### 3. Running Tests
+To execute the test suite run the following command (Docker must be running, see [Testing](#testing)):
 
 ```bash
 ./gradlew test
@@ -62,6 +80,100 @@ To execute the test suite run the following command:
 
 ## Architecture
 <img width="1714" height="952" alt="evcm" src="https://github.com/user-attachments/assets/47e18fcd-90cc-457c-82d1-be267c4156e4" />
+
+### System Overview
+
+The system follows a client-server architecture with a thin client. The web client (React, served locally on `http://localhost:5173`) is only the presentation layer, while business logic, access control and data matching live on the server. Changes to the business rules therefore only need a server release.
+
+The server is a single Spring Boot application that exposes:
+
+- a **REST API** for authentication, user accounts, vehicles, the car catalogue and admin tooling,
+- a **GraphQL API** for charger search, so the client asks only for the station fields it actually displays.
+
+Charger data comes from [Open Charge Map](https://openchargemap.org) and is replicated into PostgreSQL with PostGIS. Only the server talks to Open Charge Map, so client traffic never counts against its rate limits.
+
+### Layers and Packages
+
+The server uses a three-layer architecture (controller, service, repository) built on Spring's `@Controller` / `@Service` / `@Repository` stereotypes and constructor-based dependency injection. Packages are split by layer rather than by domain:
+
+| Package | Responsibility |
+|---|---|
+| `controller.app` | REST controllers used by the client (`AuthController`, `UserController`, `VehicleController`, `CatalogController`) and the GraphQL `ChargePointController` |
+| `controller.integration` | `OpenChargeController`: admin-only access to Open Charge Map |
+| `service` | Business logic: `AuthService`, `SessionService`, `UserService`, `VehicleService`, `CatalogService`, `LocalChargePointService`, `OpenChargeApiService` |
+| `repository` | Spring Data JPA repositories and the native spatial search (`ChargerPointSearchRepositoryImpl`) |
+| `entity` | JPA entities and enums (`UserRole`, `VehicleInlet`, `ConnectorType`, `CurrentType`, ...) |
+| `dto` | Request objects (`req.local` from the client, `req.ocm` mirroring Open Charge Map JSON) and response objects (`res`) |
+| `mapper` | MapStruct `ChargerMapper` from Open Charge Map DTOs to entities |
+| `security` | `JwtService`, `JwtAuthFilter`, `RateLimitFilter` |
+| `scheduler` | `ChargerSyncScheduler` |
+| `exception` | Domain exceptions, `GlobalExceptionHandler` (REST) and `GraphQlErrorHandler` (GraphQL) |
+| `config` | Security, CORS, OpenAPI, scheduling and typed `@ConfigurationProperties` |
+
+Controllers are thin: they validate input (`@Valid` with Jakarta Bean Validation) and delegate to a service. Services do not deal with HTTP status codes; they throw domain exceptions such as `InvalidFieldException` or `LastAdminException`, which the exception handlers turn into the error formats described in [API Documentation](#api-documentation). Most services run in read-only transactions by default and mark writing methods explicitly.
+
+The Open Charge Map client is hidden behind the `OpenChargeApiContract` interface, so another charger data provider can be plugged in without changing the code that uses it.
+
+### Request Flow
+
+```
+client ──► JwtAuthFilter ──► RateLimitFilter ──► controller ──► service ──► repository ──► PostgreSQL + PostGIS
+```
+
+1. `JwtAuthFilter` reads the `Authorization: Bearer` header, validates the token and puts the user into the security context.
+2. `RateLimitFilter` takes a token from the client's bucket (keyed by account or IP) or answers `429`.
+3. Spring Security checks the route rules (public, authenticated, `ADMIN`).
+4. The controller maps the request to a DTO and calls the service, which works with entities through repositories and returns response DTOs.
+
+### Data Model
+
+Entities and DTOs are kept apart, so the database structure is never exposed directly and sensitive fields (such as the password hash) never leave the server.
+
+- **User** (`users` table, since `user` is reserved in PostgreSQL) implements Spring Security's `UserDetails` and holds a set of roles (`USER`, `ADMIN`) and an optional avatar seed.
+- **Vehicle** belongs to one user and stores brand, model, year, market, battery and charging parameters. Supported inlets are stored as strings in the `vehicle_inlets` table.
+- **ChargerPoint** with **AddressInfo** (location), **Connection** (connector type, current type, power), **Operator** and **DataProvider** mirrors the relevant part of the Open Charge Map model.
+- **RefreshToken** stores hashed refresh tokens per user.
+- **CarBrand** and **CarModel** form the car catalogue.
+
+The schema is created and versioned by Flyway migrations in `src/main/resources/db/migration` (`V1` to `V8`). Hibernate runs with `ddl-auto=validate`, so it only checks that entities match the migrated schema.
+
+### Charger Data Sync
+
+1. `OpenChargeApiService` calls the Open Charge Map API with a centre point, distance and result limit, and reads the response into `ChargerPointRequest` records.
+2. `ChargerMapper` (MapStruct) converts them into entities and builds the station location as a JTS `Point` in SRID 4326 (WGS 84, the system used by GPS and Open Charge Map).
+3. Stations are upserted: new ones are inserted and existing ones are updated, so repeated imports never create duplicates. The result reports how many stations were created and updated.
+
+The import is started either by `ChargerSyncScheduler` (every three hours, configured with `charger.sync.*`, can be switched off with `charger.sync.enabled=false`) or manually by an admin through `/api/admin/chargers/save`.
+
+### Spatial Search
+
+Station locations are stored in `address_info.location` as `geometry(Point, 4326)` with a GiST index (migration `V2`). `ChargerPointSearchRepositoryImpl` builds a native SQL query, since JPQL has no PostGIS functions:
+
+- **Radius search:** `ST_DWithin` uses the GiST index to discard far-away stations (the radius is converted from kilometres to degrees), then `ST_DistanceSphere` computes the exact distance in metres and filters out stations outside the radius.
+- **Viewport search:** the `&&` operator checks the station against a box built with `ST_MakeEnvelope`; distance is measured from the centre of the box.
+- **Connector matching:** a `CROSS JOIN LATERAL` subquery counts, for each station, the connections that match the vehicle's compatible connector types and the requested current, and finds their highest power. Stations without a matching connection are dropped. The inlet-to-connector mapping is defined in the `VehicleInlet` enum (see [Vehicles](#vehicles--apivehicles)).
+- **Sorting and paging** run in the database. Sorting by power or number of points always falls back to distance and station id, so the order is deterministic.
+
+The search returns only station ids and distances. The full stations are then loaded in one query (`findAllWithDetailsByIdIn`, `JOIN FETCH` on address, operator and data provider), which avoids N+1 queries. All values are bound as query parameters.
+
+### Security
+
+- **Stateless sessions:** the server keeps no HTTP session; every request carries its own token. CSRF protection is disabled because tokens are sent in the `Authorization` header, not in cookies.
+- **Login:** `AuthService` passes the credentials to Spring Security's `AuthenticationManager`, which uses a `DaoAuthenticationProvider` with BCrypt password hashes.
+- **Access tokens:** JWTs signed with HMAC (`JWT_SECRET_KEY`). `JwtAuthFilter` validates the signature and expiry only and reads the e-mail and roles from the token, so no database lookup is needed per request.
+- **Refresh tokens:** 32 random bytes from `SecureRandom`, Base64URL-encoded. Only their SHA-256 hash is stored, together with the expiry date (30 days by default). Each refresh token works once and is replaced by a new pair; changing the password revokes all of a user's refresh tokens.
+- **Roles:** `USER` for every new account, `ADMIN` for `/api/admin/**` and access to all vehicles. The last admin account cannot be deleted.
+- **CORS:** allows the local client origin, the `GET`, `POST`, `PUT` and `DELETE` methods and the `Authorization` and `Content-Type` headers, and exposes the rate limit headers (`Retry-After`, `X-Rate-Limit-Remaining`).
+
+## Testing
+
+The test suite runs with JUnit 5 and is split into packages that mirror the main source tree:
+
+- **Unit tests** cover services, filters, enums and DTO validation. Dependencies are replaced with Mockito mocks and every test follows the Arrange-Act-Assert pattern.
+- **Integration tests** run against a real `postgis/postgis:16-3.5-alpine` container started by Testcontainers (`TestContainersConfig`). An in-memory database such as H2 cannot run PostGIS functions, so the spatial queries, repositories and Flyway migrations are tested on the same image as production.
+- **Controller tests** cover the REST and GraphQL endpoints together with security rules, validation and error responses, rate limiting and the health endpoint.
+
+Docker must be running for `./gradlew test`. The [CI workflow](.github/workflows/ci.yaml) runs the full suite on GitHub Actions for every pull request. The [Postman collection](postman) covers end-to-end scenarios for auth, users, vehicles, chargers and rate limiting.
 
 ## API Documentation
 
@@ -95,7 +207,7 @@ A missing, invalid or expired token on a protected endpoint returns `401`; a val
 
 | Access level | Endpoints |
 |---|---|
-| Public | `/api/auth/**`, `/graphql/chargers`, Swagger / OpenAPI docs |
+| Public | `/api/auth/**`, `/api/catalog/**`, `/graphql/chargers`, `/actuator/health`, Swagger / OpenAPI docs |
 | Authenticated (`USER` or `ADMIN`) | `/api/users/me/**`, `/api/vehicles/**` |
 | Admin only (`ADMIN`) | `/api/admin/**` |
 
@@ -303,6 +415,33 @@ Errors: `400` validation failed, `401` missing, invalid or expired token, `403` 
 | `CCS2` | `CCS2`, `TYPE_2`, `TYPE_2_SOCKET_ONLY`, `TYPE_2_TETHERED` |
 | `CHADEMO` | `CHADEMO` |
 | `NACS` | `NACS`, `TESLA` |
+
+#### Catalogue — `/api/catalog`
+
+Public and not rate limited. Used to prefill the vehicle form; brand and model in a vehicle remain free text.
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/catalog/brands` | List brands |
+| `GET` | `/api/catalog/brands/{slug}/models` | List models of a brand |
+
+```json
+[{ "slug": "tesla", "name": "Tesla" }]
+```
+
+```json
+[
+  {
+    "id": 2,
+    "name": "Model 3 Long Range",
+    "supportedInlets": ["CCS2"],
+    "batteryCapacityKwh": 75.0,
+    "maxAcPowerKw": 11.0,
+    "maxDcPowerKw": 250.0,
+    "acPhases": 3
+  }
+]
+```
 
 #### Admin — `/api/admin/chargers`
 
