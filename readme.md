@@ -61,7 +61,7 @@ To execute the test suite run the following command:
 ```
 
 ## Architecture
-<img width="1806" height="980" alt="image" src="https://github.com/user-attachments/assets/e1b687a8-e257-4735-b0b9-b5ff83c29b2f" />
+<img width="1714" height="952" alt="evcm" src="https://github.com/user-attachments/assets/47e18fcd-90cc-457c-82d1-be267c4156e4" />
 
 ## API Documentation
 
